@@ -1,0 +1,110 @@
+name: Prebuild Devcontainer
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build (leave empty for default branch)'
+        required: false
+        type: string
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      devcontainers: ${{ steps.find.outputs.devcontainers }}
+      branch_tag: ${{ steps.set-branch.outputs.tag }}
+    steps:
+      - name: Determine branch
+        id: set-branch
+        run: |
+          if [ "${{ github.event.inputs.branch }}" != "" ]; then
+            # Manual trigger with custom branch
+            BRANCH="${{ github.event.inputs.branch }}"
+          else
+            # Auto trigger or manual without branch - use current branch
+            BRANCH=${GITHUB_REF#refs/heads/}
+          fi
+          BRANCH_TAG=$(echo "$BRANCH" | sed 's/\//-/g')
+          echo "tag=$BRANCH_TAG" >> $GITHUB_OUTPUT
+          echo "Using branch tag: $BRANCH_TAG"
+
+      - uses: actions/checkout@v3
+        with:
+          ref: ${{ github.event.inputs.branch || github.ref }}
+
+      - name: Find all devcontainers
+        id: find
+        run: |
+          # Find all devcontainer.json files
+          configs=$(find .devcontainer -name "devcontainer.json" -type f)
+
+          # Build JSON array with folder and subdir info
+          json_array="["
+          first=true
+
+          for config in $configs; do
+            # Get the directory containing devcontainer.json
+            dir=$(dirname "$config")
+
+            # Determine if it's root or a subdirectory
+            if [ "$dir" = ".devcontainer" ]; then
+              # Root devcontainer - use . as the folder
+              folder="."
+              subdir=""
+              name="root"
+            else
+              # Subdirectory devcontainer - use the full path to the subdirectory
+              folder="$dir"
+              subdir=$(echo "$dir" | sed 's|.devcontainer/||')
+              name="$subdir"
+            fi
+
+            if [ "$first" = true ]; then
+              first=false
+            else
+              json_array+=","
+            fi
+
+            json_array+="{\"folder\":\"$folder\",\"subdir\":\"$subdir\",\"name\":\"$name\"}"
+          done
+
+          json_array+="]"
+          echo "devcontainers=$json_array" >> $GITHUB_OUTPUT
+          echo "Found devcontainers: $json_array"
+
+  prebuild:
+    needs: discover
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        devcontainer: ${{ fromJson(needs.discover.outputs.devcontainers) }}
+      fail-fast: false
+
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          ref: ${{ github.event.inputs.branch || github.ref }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v2
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push devcontainer
+        uses: devcontainers/ci@v0.3
+        with:
+          subFolder: ${{ matrix.devcontainer.folder }}
+          imageName: ghcr.io/${{ github.repository }}${{ matrix.devcontainer.subdir && format('/{0}', matrix.devcontainer.subdir) || '' }}/prebuild
+          cacheFrom: ghcr.io/${{ github.repository }}${{ matrix.devcontainer.subdir && format('/{0}', matrix.devcontainer.subdir) || '' }}/prebuild
+          imageTag: ${{ needs.discover.outputs.branch_tag }}
+          push: always
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
